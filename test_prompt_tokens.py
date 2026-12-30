@@ -14,6 +14,7 @@ for every request regardless of size -- including a verified 181,816-byte,
 codeword from message 1). Clients that size their context off usage were being
 handed a number four orders of magnitude too small.
 """
+import json
 import unittest
 
 import server
@@ -42,6 +43,35 @@ class PromptTokensTests(unittest.TestCase):
         got = server.prompt_tokens_of(usage)
         self.assertEqual(got, 52002)
         self.assertGreater(got, 1000, "a cached prompt must not look empty")
+
+
+class OpenAIUsageTests(unittest.TestCase):
+    USAGE = {
+        "input_tokens": 2,
+        "cache_read_input_tokens": 10468,
+        "cache_creation_input_tokens": 37795,
+        "output_tokens": 10,
+    }
+    WANT = {
+        "prompt_tokens": 48265,
+        "completion_tokens": 10,
+        "total_tokens": 48275,
+        "prompt_tokens_details": {"cached_tokens": 10468, "cache_write_tokens": 37795},
+    }
+
+    def test_every_reply_shape_reports_the_same_usage(self):
+        call = {"id": "t", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        last = lambda sse: json.loads(sse.removeprefix("data: "))
+        self.assertEqual(server.make_completion_response("m", "hi", self.USAGE)["usage"], self.WANT)
+        self.assertEqual(
+            server.make_tool_calls_response("m", "", [call], self.USAGE)["usage"], self.WANT)
+        finish = last(server.make_sse_chunk("m", "", finish=True, usage=self.USAGE))
+        self.assertEqual((finish["usage"], finish["choices"][0]["finish_reason"]), (self.WANT, "stop"))
+        chunks = [last(c) for c in server.make_tool_calls_sse_chunks("m", [call], self.USAGE)]
+        self.assertEqual([c.get("usage") for c in chunks], [None, self.WANT])
+
+    def test_content_chunks_carry_no_usage(self):
+        self.assertNotIn("usage", server.make_sse_chunk("m", "hi"))
 
 
 if __name__ == "__main__":

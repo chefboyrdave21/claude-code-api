@@ -14,6 +14,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Streamed replies report `usage` on the finish chunk. They reported nothing, so a
+  gateway could not count or price them.
+- `usage.prompt_tokens_details` splits cached input into `cached_tokens` (reads)
+  and `cache_write_tokens`, which are billed at different rates.
+
 ### Fixed
 - Model discovery renews an expired Claude login. It only read the access token,
   which lives about 8 hours, so after a quiet stretch it got 401, and after a
