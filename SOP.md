@@ -81,6 +81,12 @@ authentication. CLI subprocesses explicitly remove an inherited
 `CLAUDE_CODE_OAUTH_TOKEN`; otherwise a token captured by the long-running systemd
 service overrides the freshly updated credential file indefinitely.
 
+The access token lives about 8 hours and only the CLI renews it, as a side effect
+of running. When the login is expired or refused, discovery therefore runs one
+small CLI turn, re-reads the file and retries once (at most one turn per 15
+minutes). It does not when that cannot help: a login without a refresh token (a
+mirror, renewed on its source host) or an `ANTHROPIC_API_KEY` in the environment.
+
 A successful, non-empty Anthropic `/v1/models` response replaces `VALID_MODELS`:
 new IDs appear and absent IDs retire. A failed or empty response preserves the
 last-good set. After re-authentication, restart the service to clear any old
@@ -354,7 +360,7 @@ unexpectedly strong or weak.
 | A single request pins the box for 30 min | That is `REQUEST_TIMEOUT = 1800`. Working as designed. Kill the subprocess or restart the unit. |
 | Answers come from the wrong model | `normalise_model` fell back to `DEFAULT_MODEL` for an unrecognised name. `journalctl --user -u claude-code-api \| grep "Unknown model"`. |
 | `/health` reports port 18782 but you started it elsewhere | Known wart: the handler returns the module constant. Trust `ss -tlnp`. |
-| `/v1/models` is missing a new model | Discovery is hourly and fails soft. `journalctl --user -u claude-code-api \| grep "Model discovery"`, or read `model_discovery` on `/health`. A failure falls back to the static seed list. |
+| `/v1/models` is missing a new model | Discovery is hourly, retries 5 minutes after a failure, renews an expired login itself, and fails soft. `journalctl --user -u claude-code-api \| grep "Model discovery"`, or read `model_discovery` on `/health`. A failure falls back to the static seed list. |
 | Requests suddenly 3x slower | Check whether `CLAUDE_API_LOAD_MCP` got set. Booting MCP servers per spawn was the original behaviour and roughly doubles latency. |
 | Vision requests fail while text works | The SDK path, not the CLI path. It reads `~/.claude/.credentials.json`: confirm the file is present, `0600`, and that `claudeAiOauth.accessToken` has not expired. |
 | Looking for `server.js` | Deleted 2026-08-16 along with `package.json` and `package-lock.json`. It was never deployed and never had the token gate. `git log -- server.js`. |
