@@ -402,8 +402,7 @@ def messages_to_prompt(messages: list) -> tuple[str, str]:
 def make_completion_response(
     model: str,
     content: str,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
+    usage: dict | None = None,
 ) -> dict:
     """Build an OpenAI-compatible chat completion response object."""
     return {
@@ -416,11 +415,7 @@ def make_completion_response(
             "message": {"role": "assistant", "content": content},
             "finish_reason": "stop",
         }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
+        "usage": openai_usage(usage or {}),
     }
 
 
@@ -428,19 +423,18 @@ def make_tool_calls_response(
     model: str,
     content: str,
     tool_calls: list,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
+    usage: dict | None = None,
 ) -> dict:
     """A chat completion that hands tool calls back to the caller."""
-    resp = make_completion_response(model, content, prompt_tokens, completion_tokens)
+    resp = make_completion_response(model, content, usage)
     choice = resp["choices"][0]
     choice["message"] = {"role": "assistant", "content": content or None, "tool_calls": tool_calls}
     choice["finish_reason"] = "tool_calls"
     return resp
 
 
-def make_tool_calls_sse_chunks(model: str, tool_calls: list) -> list[str]:
-    """SSE chunks for tool calls: one delta per call, then finish_reason=tool_calls."""
+def make_tool_calls_sse_chunks(model: str, tool_calls: list, usage: dict) -> list[str]:
+    """SSE chunks for tool calls: one delta per call, then finish_reason=tool_calls with usage."""
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
     def chunk(delta: dict, finish: str | None) -> str:
@@ -450,6 +444,7 @@ def make_tool_calls_sse_chunks(model: str, tool_calls: list) -> list[str]:
             "created": int(time.time()),
             "model": model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            **({"usage": openai_usage(usage)} if finish else {}),
         }) + "\n\n"
 
     out = [chunk({"tool_calls": [dict(call, index=i)]}, None) for i, call in enumerate(tool_calls)]
@@ -457,8 +452,13 @@ def make_tool_calls_sse_chunks(model: str, tool_calls: list) -> list[str]:
     return out
 
 
-def make_sse_chunk(model: str, delta: str, finish: bool = False) -> str:
-    """Format a single SSE data line for streaming chat completions."""
+def make_sse_chunk(model: str, delta: str, finish: bool = False, usage: dict | None = None) -> str:
+    """Format a single SSE data line for streaming chat completions.
+
+    Pass claude's `usage` with the finish chunk. It rides on that chunk rather
+    than on an extra one with empty `choices`, which clients that did not ask
+    for include_usage may index into.
+    """
     obj = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
         "object": "chat.completion.chunk",
@@ -470,6 +470,8 @@ def make_sse_chunk(model: str, delta: str, finish: bool = False) -> str:
             "finish_reason": "stop" if finish else None,
         }],
     }
+    if usage is not None:
+        obj["usage"] = openai_usage(usage)
     return f"data: {json.dumps(obj)}\n\n"
 
 
@@ -548,6 +550,27 @@ def prompt_tokens_of(usage: dict) -> int:
         + usage.get("cache_read_input_tokens", 0)
         + usage.get("cache_creation_input_tokens", 0)
     )
+
+
+def openai_usage(usage: dict) -> dict:
+    """claude's usage as an OpenAI usage object, cache reads and writes split out.
+
+    Each is billed at its own rate (a read costs about 1/20 of plain input, a
+    write 1.25x), so a total alone cannot be priced. Both are parts of
+    prompt_tokens. `cache_write_tokens` is not an OpenAI field; the name is
+    OpenRouter's.
+    """
+    prompt = prompt_tokens_of(usage)
+    completion = usage.get("output_tokens", 0)
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {
+            "cached_tokens": usage.get("cache_read_input_tokens", 0),
+            "cache_write_tokens": usage.get("cache_creation_input_tokens", 0),
+        },
+    }
 
 
 async def _run_claude_json(model: str, prompt, system: str) -> tuple[str, dict]:
@@ -1281,15 +1304,12 @@ async def _handle_tool_completion(
     log.info("← %s | model=%s | %d tool calls%s | %d output chars", request.remote, model,
              len(calls), f" ({', '.join(c['function']['name'] for c in calls)})" if calls else "",
              len(text))
-    prompt_tokens = prompt_tokens_of(usage)
-    completion_tokens = usage.get("output_tokens", 0)
-
     if not streaming:
         if calls:
             return web.json_response(make_tool_calls_response(
-                model, text, calls, prompt_tokens, completion_tokens))
+                model, text, calls, usage))
         return web.json_response(make_completion_response(
-            model, text, prompt_tokens, completion_tokens))
+            model, text, usage))
 
     response = web.StreamResponse(headers={
         "Content-Type": "text/event-stream",
@@ -1310,10 +1330,10 @@ async def _handle_tool_completion(
             if delta:
                 await response.write(make_sse_chunk(model, delta).encode())
         if calls:
-            for c in make_tool_calls_sse_chunks(model, calls):
+            for c in make_tool_calls_sse_chunks(model, calls, usage):
                 await response.write(c.encode())
         else:
-            await response.write(make_sse_chunk(model, "", finish=True).encode())
+            await response.write(make_sse_chunk(model, "", finish=True, usage=usage).encode())
         await response.write(b"data: [DONE]\n\n")
         await response.write_eof()
     except Exception:
@@ -1370,7 +1390,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
                 if delta:
                     await response.write(make_sse_chunk(model, delta).encode())
 
-            await response.write(make_sse_chunk(model, "", finish=True).encode())
+            await response.write(make_sse_chunk(model, "", finish=True, usage=usage).encode())
             await response.write(b"data: [DONE]\n\n")
 
         except Exception as exc:
@@ -1401,8 +1421,7 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
         resp = make_completion_response(
             model=model,
             content=text,
-            prompt_tokens=prompt_tokens_of(usage),
-            completion_tokens=usage.get("output_tokens", 0),
+            usage=usage,
         )
         return web.json_response(resp)
 
