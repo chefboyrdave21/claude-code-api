@@ -92,9 +92,9 @@ HEALTH_ERROR_MAX_CHARS = 200
 # without a code change. A failed/empty response preserves the last-good set.
 #
 # This seed exists so the wrapper is useful before the first refresh completes
-# and if discovery is ever down. Every entry was verified against the installed
-# CLI (2.1.233) on 2026-08-16 with `claude --print --model <id>`, not copied
-# from documentation.
+# and if discovery is ever down. The 4.x and 5 entries were verified against CLI
+# 2.1.233 on 2026-08-16 and the 5.1 to 5.6 entries against CLI 2.1.352 on
+# 2026-12-30, with `claude --print --model <id>`, not copied from documentation.
 #
 # History worth keeping: discovery was silently broken from at least 2026-08-15
 # because the OAuth token was passed as `api_key=` (sent as `x-api-key`) rather
@@ -104,6 +104,13 @@ HEALTH_ERROR_MAX_CHARS = 200
 # reports discovery state explicitly.
 SEED_MODELS = frozenset({
     # Claude 5 family (current)
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-1",
     "claude-opus-5",
     "claude-sonnet-5",
     "claude-fable-5",
@@ -122,6 +129,13 @@ VALID_MODELS = set(SEED_MODELS)
 # refreshes actually periodic, and the lazy check stays as a cheap backstop if
 # the loop ever dies.
 MODEL_REFRESH_INTERVAL = 3600  # seconds
+# After a failure, look again sooner: a boot without network, or a login that
+# another host is about to re-mirror, should not cost an hour of a stale list.
+MODEL_RETRY_INTERVAL = 300
+# At most one renewal turn per this many seconds, so a login that cannot be
+# renewed does not become a CLI turn per /v1/models caller.
+RENEWAL_COOLDOWN = 900
+RENEWAL_TIMEOUT = 120
 
 # Map OpenAI / shorthand / provider-prefixed names → canonical claude model IDs
 MODEL_ALIASES: dict[str, str] = {
@@ -163,6 +177,8 @@ MODEL_ALIASES: dict[str, str] = {
 log = logging.getLogger("claude-code-api")
 _sem: asyncio.Semaphore | None = None
 _last_model_refresh: float = 0.0
+_last_renewal_attempt: float = 0.0
+_renewal_lock = asyncio.Lock()
 # Discovery health, surfaced on /health. False until a refresh actually succeeds,
 # so "never worked" is distinguishable from "worked and is current".
 _discovery_ok: bool = False
@@ -1073,9 +1089,19 @@ async def _refresh_models() -> None:
     """
     global _last_model_refresh, _discovery_ok, _discovery_error
     try:
+        if _login_expired():
+            await _renew_login()
         token = _get_oauth_token()
-        client = anthropic_sdk.AsyncAnthropic(auth_token=token)
-        page = await asyncio.wait_for(client.models.list(limit=100), timeout=15)
+        try:
+            page = await _list_models(token)
+        except anthropic_sdk.AuthenticationError:
+            # Refused although the file calls it valid (revoked, or expired
+            # between the check and the call). Retry only with a NEW token.
+            await _renew_login(rejected=token)
+            renewed = _get_oauth_token()
+            if renewed == token:
+                raise
+            page = await _list_models(renewed)
         discovered = {m.id for m in page.data if m.id.startswith("claude-")}
         if discovered:
             added = discovered - VALID_MODELS
@@ -1097,7 +1123,8 @@ async def _refresh_models() -> None:
             _discovery_error = "API returned no claude-* models"
             log.error("Model discovery returned an EMPTY model list; keeping the static list")
     except Exception as exc:
-        _discovery_error = str(exc)
+        _discovery_ok = False
+        _discovery_error = str(exc) or type(exc).__name__
         # ERROR, not WARNING, and it says what the consequence is. A stale list
         # and a fresh one produce an identical /v1/models response, so the log
         # is the only place this is visible. /health carries it too.
@@ -1107,11 +1134,61 @@ async def _refresh_models() -> None:
         )
 
 
+async def _list_models(token: str):
+    client = anthropic_sdk.AsyncAnthropic(auth_token=token)
+    return await asyncio.wait_for(client.models.list(limit=100), timeout=15)
+
+
+def _read_login() -> dict:
+    with open(CREDS_PATH) as f:
+        return json.load(f)["claudeAiOauth"]
+
+
 def _get_oauth_token() -> str:
     """Read the current OAuth access token from Claude Code credentials."""
-    with open(CREDS_PATH) as f:
-        creds = json.load(f)
-    return creds["claudeAiOauth"]["accessToken"]
+    return _read_login()["accessToken"]
+
+
+def _login_expired() -> bool:
+    expires_at = _read_login().get("expiresAt")  # milliseconds
+    return bool(expires_at) and expires_at / 1000 <= time.time() + 60
+
+
+async def _renew_login(rejected: str | None = None) -> None:
+    """Have the Claude CLI renew the login by running one tiny turn.
+
+    The access token lives about 8 hours and only the CLI renews it, as a side
+    effect of running. Discovery just read the file, so a quiet night left it
+    401ing. The CLI stays the only owner of the refresh token: it is single-use,
+    and a second refresher could log every Claude session on the host out.
+
+    Does nothing where a turn could not help: no refresh token (a mirrored
+    login, as on chiap01), or an API key in the environment, which the CLI bills
+    instead of touching the login. Never raises; the caller re-reads the file.
+    """
+    global _last_renewal_attempt
+    async with _renewal_lock:
+        login = _read_login()
+        # Whoever held the lock before us may already have renewed it.
+        if not _login_expired() and login["accessToken"] != rejected:
+            return
+        if not login.get("refreshToken"):
+            log.warning("Claude login expired and has no refresh token here; "
+                        "it must be renewed on the host it is mirrored from")
+            return
+        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+            log.warning("Claude login expired, but the CLI uses an API key here and will not renew it")
+            return
+        if time.time() - _last_renewal_attempt < RENEWAL_COOLDOWN:
+            return
+        _last_renewal_attempt = time.time()
+        log.info("Claude login expired; running one CLI turn to renew it")
+        try:
+            # "haiku" is the CLI's own alias, so it cannot go stale here.
+            await asyncio.wait_for(
+                _run_claude_cli("haiku", "Reply with: ok", "ok"), RENEWAL_TIMEOUT)
+        except Exception as exc:
+            log.error("Claude login renewal failed: %s", str(exc) or type(exc).__name__)
 
 
 async def _fake_stream_chunks(text: str, chunk_size: int = 80) -> AsyncIterator[str]:
@@ -1354,7 +1431,8 @@ async def _refresh_loop() -> None:
     """
     while True:
         try:
-            await asyncio.sleep(MODEL_REFRESH_INTERVAL)
+            await asyncio.sleep(MODEL_REFRESH_INTERVAL if _discovery_ok
+                                else min(MODEL_RETRY_INTERVAL, MODEL_REFRESH_INTERVAL))
             await _refresh_models()
         except asyncio.CancelledError:
             raise

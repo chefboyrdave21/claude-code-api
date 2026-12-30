@@ -15,6 +15,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- Model discovery renews an expired Claude login. It only read the access token,
+  which lives about 8 hours, so after a quiet stretch it got 401, and after a
+  restart only the static seed was served (newer models then answered 404 through
+  skgateway, 2026-12-28 to 12-30). It now runs one small CLI turn when the login
+  is expired or refused, re-reads the file and retries once: at most one turn per
+  15 minutes, and none where it cannot help (no refresh token, or an API key in
+  the environment). A failed lookup is retried after 5 minutes instead of an hour.
+- `/health` `model_discovery.ok` turns false when the latest lookup failed. It
+  stayed true forever after the first success.
+- The static seed includes the current 5.1 to 5.6 models.
 - Recurring "no free claude slot within 90s" outages (2026-10-11, 2026-10-21):
   claude children whose exit asyncio never noticed stayed `<defunct>` and held
   their concurrency slot until a restart. Root cause: Python 3.12's

@@ -13,6 +13,11 @@ import server
 class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.original = set(server.VALID_MODELS)
+        # These stub the token, so the credentials file must not be read either.
+        # Renewal has its own tests in test_login_renewal.py.
+        patch = mock.patch.object(server, "_login_expired", return_value=False)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self):
         server.VALID_MODELS.clear()
